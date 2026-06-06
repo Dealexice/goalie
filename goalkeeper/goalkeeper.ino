@@ -1,10 +1,10 @@
 // ═══════════════════════════════════════════════════════════════
 //  MOTORIZED GOALKEEPER — ESP32 Firmware
-//  Derived from motorized_goalie.md, with logic fixes marked "FIX:".
 //
 //  Board    : ESP32-S3 (Arduino framework)
 //  Driver   : DRV8833 (dual-PWM in/in control; nSLEEP tied HIGH in hardware)
-//  Libraries: Wire.h, LiquidCrystal_I2C.h
+//  Display  : GM009605 0.96" OLED (SSD1306, 128x64, I2C @ 0x3C)
+//  Libraries: U8g2lib.h, Wire.h
 //
 //  Control model (1-D):
 //    The tracking HC-SR04 reads the ball's position on the goalie's
@@ -12,13 +12,17 @@
 //    TARGET_CM (the reading when the paddle is aligned with the ball).
 //    Limit switches + a power-on homing routine establish the rail ends.
 //
-//  NOTE on the LEDC API: this uses the Arduino-ESP32 *v2.x* channel-based
-//  API (ledcSetup / ledcAttachPin / ledcWrite(channel,...)). On core v3.x
-//  replace with ledcAttach(pin, freq, res) + ledcWrite(pin, duty).
+//  NOTE on the LEDC API: this targets the Arduino-ESP32 *v3.x* pin-based
+//  API (ledcAttach(pin, freq, res) + ledcWrite(pin, duty)). On core v2.x
+//  use ledcSetup(ch,...) + ledcAttachPin(pin, ch) + ledcWrite(ch, duty).
+//
+//  SERIAL DISTANCE TEST: with DEBUG_SERIAL on, both ultrasonic sensors are
+//  printed to the Serial Monitor (115200 baud) every DIAG_INTERVAL_MS so you
+//  can verify/calibrate the tracking and goal-line sensors live.
 // ═══════════════════════════════════════════════════════════════
 
+#include <U8g2lib.h>
 #include <Wire.h>
-#include <LiquidCrystal_I2C.h>
 
 // ─── Pin Definitions (ESP32-S3) ──────────────────────────────
 #define TRIG_TRACK    4
@@ -30,16 +34,16 @@
 // DRV8833 nSLEEP is tied HIGH in hardware (see wiring guide). The driver's
 // internal pulldowns hold AIN1/AIN2 LOW (coast) during boot, so the motor
 // stays still until setup() configures PWM.
-#define LIMIT_LEFT    17      // INPUT_PULLUP, LOW = pressed
-#define LIMIT_RIGHT   18      // INPUT_PULLUP, LOW = pressed
+#define LIMIT_LEFT    18      // INPUT_PULLUP, LOW = pressed
+#define LIMIT_RIGHT   19      // INPUT_PULLUP, LOW = pressed
 #define I2C_SDA       8
 #define I2C_SCL       9
 
 // ─── Tunable Constants ───────────────────────────────────────
-#define TARGET_CM         15.0f   // FIX: reading when ball is aligned w/ paddle (CALIBRATE)
+#define TARGET_CM         15.0f   // reading when ball is aligned w/ paddle (CALIBRATE)
 #define DEAD_ZONE_CM      1.5f    // |error| below this -> brake (threshold only)
 #define BALL_MAX_CM       55.0f   // ignore readings beyond this
-#define PREDICT_MS        40.0f   // FIX: fixed look-ahead horizon (ms)
+#define PREDICT_MS        40.0f   // fixed look-ahead horizon (ms)
 #define KP_DUTY           14.0f   // PWM duty per cm of error
 #define GOAL_THRESHOLD_CM 8.0f
 #define GOAL_DEBOUNCE_MS  1500
@@ -48,12 +52,10 @@
 #define MAX_PWM_DUTY      255
 #define EMA_ALPHA         0.4f
 #define HOMING_CENTER_MS  800     // ms from left endstop to center @ MIN_PWM_DUTY
-#define HOMING_TIMEOUT_MS 8000    // FIX: abort homing if endstop never trips
-#define ECHO_TIMEOUT_US   6000    // FIX: ~1m round-trip; was 25000 (blocked every idle loop)
+#define HOMING_TIMEOUT_MS 8000    // abort homing if endstop never trips
+#define ECHO_TIMEOUT_US   6000    // ~1m round-trip; bounds idle-loop blocking
 
-// ─── PWM Configuration ──────────────────────────────────────
-#define PWM_CH_AIN1   0
-#define PWM_CH_AIN2   1
+// ─── PWM Configuration (v3.x pin-based LEDC) ─────────────────
 #define PWM_FREQ      20000
 #define PWM_BITS      8
 #define PWM_FULL      (1 << PWM_BITS)   // 256 = solid 100% duty (for brake)
@@ -62,18 +64,23 @@
 // Set true if the goalie moves AWAY from the ball during testing.
 #define INVERT_DIRECTION false
 
-// ─── Debug ───────────────────────────────────────────────────
-#define DEBUG_SERIAL  true
+// ─── Debug / Serial distance test ────────────────────────────
+#define DEBUG_SERIAL      true
+#define DIAG_INTERVAL_MS  250     // how often to print the sensor distances
+
+// ─── OLED Display (GM009605 / SSD1306) ───────────────────────
+#define OLED_ADDR     0x3C    // SSD1306 default; some modules use 0x3D
+// Full-buffer (_F_) hardware-I2C driver for a 128x64 SSD1306 on the Wire bus.
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C display(U8G2_R0, /* reset=*/ U8X8_PIN_NONE);
 
 // ─── Global State ────────────────────────────────────────────
-LiquidCrystal_I2C lcd(0x27, 16, 2);   // try 0x3F if blank
-
 float         filteredDist  = TARGET_CM;
 float         prevDist       = TARGET_CM;
 int           score          = 0;
 bool          goalActive     = false;
 unsigned long lastGoalMs     = 0;
 unsigned long lastLoopUs     = 0;
+unsigned long lastDiagMs     = 0;
 bool          ballWasLost    = true;
 
 // ─── Sensor Functions ────────────────────────────────────────
@@ -84,13 +91,24 @@ float ping(uint8_t trigPin, uint8_t echoPin) {
   delayMicroseconds(10);
   digitalWrite(trigPin, LOW);
 
-  long us = pulseIn(echoPin, HIGH, ECHO_TIMEOUT_US);  // FIX: bounded timeout
-  if (us == 0) return BALL_MAX_CM + 1.0f;             // no echo / out of range
+  long us = pulseIn(echoPin, HIGH, ECHO_TIMEOUT_US);
+  if (us == 0) return BALL_MAX_CM + 1.0f;
   return (float)us / 58.0f;
 }
 
 float emaFilter(float newVal, float prevEma) {
   return EMA_ALPHA * newVal + (1.0f - EMA_ALPHA) * prevEma;
+}
+
+// Print a distance in cm, or "out-of-range" when ping() returned its no-echo
+// sentinel (> BALL_MAX_CM). Used by the serial distance test.
+void printCm(float cm) {
+  if (cm > BALL_MAX_CM) {
+    Serial.print("--.- cm (OOR)");
+  } else {
+    Serial.print(cm, 1);
+    Serial.print(" cm");
+  }
 }
 
 // ─── Motor Control ───────────────────────────────────────────
@@ -102,25 +120,24 @@ void driveRaw(int logicalDir, int duty) {
   int phys = INVERT_DIRECTION ? -logicalDir : logicalDir;
   int d = constrain(duty, 0, MAX_PWM_DUTY);
   switch (phys) {
-    case  1: 
-      ledcWrite(PWM_CH_AIN1, d); 
-      ledcWrite(PWM_CH_AIN2, 0); 
+    case  1:
+      ledcWrite(AIN1, d);
+      ledcWrite(AIN2, 0);
       break;
-    case -1: 
-      ledcWrite(PWM_CH_AIN1, 0); 
-      ledcWrite(PWM_CH_AIN2, d); 
+    case -1:
+      ledcWrite(AIN1, 0);
+      ledcWrite(AIN2, d);
       break;
     default: // brake (both inputs HIGH -> DRV8833 short-brake)
-      ledcWrite(PWM_CH_AIN1, PWM_FULL);
-      ledcWrite(PWM_CH_AIN2, PWM_FULL);
+      ledcWrite(AIN1, PWM_FULL);
+      ledcWrite(AIN2, PWM_FULL);
       break;
   }
 }
 
 void setMotor(int direction, int duty) {
-  // FIX: guard on the LOGICAL direction BEFORE inversion. The doc (and the
-  // previous code) inverted first, so enabling INVERT_DIRECTION silently
-  // checked the wrong switch and let the carriage crash into an endstop.
+  // Guard on the LOGICAL direction BEFORE inversion, so enabling
+  // INVERT_DIRECTION can't make the endstop check read the wrong switch.
   bool leftHit  = (digitalRead(LIMIT_LEFT)  == LOW);
   bool rightHit = (digitalRead(LIMIT_RIGHT) == LOW);
   if ((direction == 1 && leftHit) || (direction == -1 && rightHit)) {
@@ -129,14 +146,23 @@ void setMotor(int direction, int duty) {
   driveRaw(direction, duty);
 }
 
-// ─── LCD ─────────────────────────────────────────────────────
-void updateLCD() {
-  lcd.setCursor(0, 0);
-  lcd.print("  GOALKEEPER    ");
-  lcd.setCursor(0, 1);
-  lcd.print("  Goals: ");
-  lcd.print(score);
-  lcd.print("       ");
+// ─── OLED ────────────────────────────────────────────────────
+// U8g2 cursor Y is the text BASELINE (bottom of the glyph), not the top.
+void updateDisplay() {
+  display.clearBuffer();
+
+  display.setFont(u8g2_font_ncenB10_tr);
+  display.setCursor(2, 14);
+  display.print("GOALKEEPER");
+
+  display.setCursor(2, 44);
+  display.print("Goals:");
+
+  display.setFont(u8g2_font_ncenB18_tr);   // big score
+  display.setCursor(80, 52);
+  display.print(score);
+
+  display.sendBuffer();
 }
 
 // ─── Homing ──────────────────────────────────────────────────
@@ -145,7 +171,7 @@ void homeCarriage() {
   unsigned long t0 = millis();
   while (digitalRead(LIMIT_LEFT) == HIGH) {
     driveRaw(1, MIN_PWM_DUTY);
-    if (millis() - t0 > HOMING_TIMEOUT_MS) break;   // FIX: watchdog, no infinite loop
+    if (millis() - t0 > HOMING_TIMEOUT_MS) break;   // watchdog, no infinite loop
     delay(5);
   }
   driveRaw(0, 0);                                   // brake
@@ -172,18 +198,15 @@ void setup() {
   pinMode(LIMIT_LEFT,  INPUT_PULLUP);
   pinMode(LIMIT_RIGHT, INPUT_PULLUP);
 
-  ledcSetup(PWM_CH_AIN1, PWM_FREQ, PWM_BITS);
-  ledcAttachPin(AIN1, PWM_CH_AIN1);
-  ledcWrite(PWM_CH_AIN1, 0);
-
-  ledcSetup(PWM_CH_AIN2, PWM_FREQ, PWM_BITS);
-  ledcAttachPin(AIN2, PWM_CH_AIN2);
-  ledcWrite(PWM_CH_AIN2, 0);
+  ledcAttach(AIN1, PWM_FREQ, PWM_BITS);
+  ledcAttach(AIN2, PWM_FREQ, PWM_BITS);
+  ledcWrite(AIN1, 0);
+  ledcWrite(AIN2, 0);
 
   Wire.begin(I2C_SDA, I2C_SCL);
-  lcd.init();
-  lcd.backlight();
-  updateLCD();
+  display.setI2CAddress(OLED_ADDR << 1);   // U8g2 uses the 8-bit address form
+  display.begin();
+  updateDisplay();
 
   homeCarriage();
 
@@ -202,9 +225,12 @@ void loop() {
   if (dt < 0.1f) dt = 0.1f;
 
   // ── Track the ball ──
-  float rawDist = ping(TRIG_TRACK, ECHO_TRACK);
+  float rawDist     = ping(TRIG_TRACK, ECHO_TRACK);
+  bool  ballInRange = (rawDist < BALL_MAX_CM);
+  float predicted   = 0.0f;
+  float error       = 0.0f;
 
-  if (rawDist < BALL_MAX_CM) {
+  if (ballInRange) {
     filteredDist = emaFilter(rawDist, filteredDist);
 
     if (ballWasLost) {
@@ -212,12 +238,12 @@ void loop() {
       ballWasLost = false;
     }
 
-    // FIX: real fixed-horizon prediction (dt no longer cancels out).
-    float rate      = (filteredDist - prevDist) / dt;   // cm/ms
-    float predicted = filteredDist + rate * PREDICT_MS;
+    // Real fixed-horizon prediction (dt does not cancel out).
+    float rate = (filteredDist - prevDist) / dt;   // cm/ms
+    predicted  = filteredDist + rate * PREDICT_MS;
 
-    // FIX: drive toward the aligned setpoint, not the dead-zone radius.
-    float error = predicted - TARGET_CM;
+    // Drive toward the aligned setpoint, not the dead-zone radius.
+    error = predicted - TARGET_CM;
 
     if (error > DEAD_ZONE_CM) {
       int duty = constrain((int)(error * KP_DUTY), MIN_PWM_DUTY, MAX_PWM_DUTY);
@@ -230,10 +256,6 @@ void loop() {
     }
 
     prevDist = filteredDist;
-
-    if (DEBUG_SERIAL) {
-      Serial.printf("dist=%.1f pred=%.1f err=%.1f\n", filteredDist, predicted, error);
-    }
   } else {
     setMotor(0, 0);
     ballWasLost = true;
@@ -250,12 +272,32 @@ void loop() {
       score++;
       lastGoalMs = now;
       goalActive = true;
-      updateLCD();
+      updateDisplay();
       if (DEBUG_SERIAL) Serial.printf("GOAL #%d\n", score);
     }
   } else if (goalDist <= BALL_MAX_CM) {
     // Only re-arm on a real "ball cleared" reading, not on a no-echo timeout.
     goalActive = false;
+  }
+
+  // ── Serial distance test (throttled) ──────────────────────────
+  // Live readout of BOTH ultrasonic sensors for bench testing/calibration.
+  // Tracking sensor shows the EMA-filtered value plus prediction/error when a
+  // ball is in range; otherwise the raw reading (or OOR). Goal sensor shows raw.
+  if (DEBUG_SERIAL && (now - lastDiagMs) >= DIAG_INTERVAL_MS) {
+    lastDiagMs = now;
+    Serial.print("Track = ");
+    printCm(ballInRange ? filteredDist : rawDist);
+    if (ballInRange) {
+      Serial.print("  (pred ");
+      Serial.print(predicted, 1);
+      Serial.print(", err ");
+      Serial.print(error, 1);
+      Serial.print(")");
+    }
+    Serial.print("   |   Goal = ");
+    printCm(goalDist);
+    Serial.println();
   }
 
   // ── Maintain loop timing ──
