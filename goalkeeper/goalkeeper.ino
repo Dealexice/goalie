@@ -2,7 +2,8 @@
 //  MOTORIZED GOALKEEPER — ESP32 Firmware
 //  Derived from motorized_goalie.md, with logic fixes marked "FIX:".
 //
-//  Platform : ESP32 (Arduino framework)
+//  Board    : ESP32-S3 (Arduino framework)
+//  Driver   : DRV8833 (dual-PWM in/in control; nSLEEP tied HIGH in hardware)
 //  Libraries: Wire.h, LiquidCrystal_I2C.h
 //
 //  Control model (1-D):
@@ -10,21 +11,29 @@
 //    axis. The loop drives the carriage so that reading converges to
 //    TARGET_CM (the reading when the paddle is aligned with the ball).
 //    Limit switches + a power-on homing routine establish the rail ends.
+//
+//  NOTE on the LEDC API: this uses the Arduino-ESP32 *v2.x* channel-based
+//  API (ledcSetup / ledcAttachPin / ledcWrite(channel,...)). On core v3.x
+//  replace with ledcAttach(pin, freq, res) + ledcWrite(pin, duty).
 // ═══════════════════════════════════════════════════════════════
 
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 
-// ─── Pin Definitions ─────────────────────────────────────────
-#define TRIG_TRACK    25
-#define ECHO_TRACK    34      // input-only; 5V->3.3V divider on ECHO
-#define TRIG_GOAL     26
-#define ECHO_GOAL     35      // input-only; 5V->3.3V divider on ECHO
-#define IN1           27
-#define IN2           14
-#define ENA           32      // PWM speed (20 kHz)
-#define LIMIT_LEFT    18      // INPUT_PULLUP, LOW = pressed
-#define LIMIT_RIGHT   19      // INPUT_PULLUP, LOW = pressed
+// ─── Pin Definitions (ESP32-S3) ──────────────────────────────
+#define TRIG_TRACK    4
+#define ECHO_TRACK    5       // 5V->3.3V divider on ECHO
+#define TRIG_GOAL     6
+#define ECHO_GOAL     7       // 5V->3.3V divider on ECHO
+#define AIN1          15      // DRV8833 AIN1 (PWM)
+#define AIN2          16      // DRV8833 AIN2 (PWM)
+// DRV8833 nSLEEP is tied HIGH in hardware (see wiring guide). The driver's
+// internal pulldowns hold AIN1/AIN2 LOW (coast) during boot, so the motor
+// stays still until setup() configures PWM.
+#define LIMIT_LEFT    17      // INPUT_PULLUP, LOW = pressed
+#define LIMIT_RIGHT   18      // INPUT_PULLUP, LOW = pressed
+#define I2C_SDA       8
+#define I2C_SCL       9
 
 // ─── Tunable Constants ───────────────────────────────────────
 #define TARGET_CM         15.0f   // FIX: reading when ball is aligned w/ paddle (CALIBRATE)
@@ -43,9 +52,11 @@
 #define ECHO_TIMEOUT_US   6000    // FIX: ~1m round-trip; was 25000 (blocked every idle loop)
 
 // ─── PWM Configuration ──────────────────────────────────────
-#define PWM_CHANNEL   0
+#define PWM_CH_AIN1   0
+#define PWM_CH_AIN2   1
 #define PWM_FREQ      20000
 #define PWM_BITS      8
+#define PWM_FULL      (1 << PWM_BITS)   // 256 = solid 100% duty (for brake)
 
 // ─── Direction Inversion ─────────────────────────────────────
 // Set true if the goalie moves AWAY from the ball during testing.
@@ -89,12 +100,21 @@ float emaFilter(float newVal, float prevEma) {
 // endstop a logical direction heads toward, so the safety guard stays valid.
 void driveRaw(int logicalDir, int duty) {
   int phys = INVERT_DIRECTION ? -logicalDir : logicalDir;
+  int d = constrain(duty, 0, MAX_PWM_DUTY);
   switch (phys) {
-    case  1: digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);  break;
-    case -1: digitalWrite(IN1, LOW);  digitalWrite(IN2, HIGH); break;
-    default: digitalWrite(IN1, HIGH); digitalWrite(IN2, HIGH); duty = 0; break; // brake
+    case  1: 
+      ledcWrite(PWM_CH_AIN1, d); 
+      ledcWrite(PWM_CH_AIN2, 0); 
+      break;
+    case -1: 
+      ledcWrite(PWM_CH_AIN1, 0); 
+      ledcWrite(PWM_CH_AIN2, d); 
+      break;
+    default: // brake (both inputs HIGH -> DRV8833 short-brake)
+      ledcWrite(PWM_CH_AIN1, PWM_FULL);
+      ledcWrite(PWM_CH_AIN2, PWM_FULL);
+      break;
   }
-  ledcWrite(PWM_CHANNEL, constrain(duty, 0, MAX_PWM_DUTY));
 }
 
 void setMotor(int direction, int duty) {
@@ -149,16 +169,18 @@ void setup() {
   pinMode(ECHO_TRACK, INPUT);
   pinMode(TRIG_GOAL,  OUTPUT);
   pinMode(ECHO_GOAL,  INPUT);
-  pinMode(IN1, OUTPUT);
-  pinMode(IN2, OUTPUT);
   pinMode(LIMIT_LEFT,  INPUT_PULLUP);
   pinMode(LIMIT_RIGHT, INPUT_PULLUP);
 
-  ledcSetup(PWM_CHANNEL, PWM_FREQ, PWM_BITS);
-  ledcAttachPin(ENA, PWM_CHANNEL);
-  ledcWrite(PWM_CHANNEL, 0);
+  ledcSetup(PWM_CH_AIN1, PWM_FREQ, PWM_BITS);
+  ledcAttachPin(AIN1, PWM_CH_AIN1);
+  ledcWrite(PWM_CH_AIN1, 0);
 
-  Wire.begin(21, 22);
+  ledcSetup(PWM_CH_AIN2, PWM_FREQ, PWM_BITS);
+  ledcAttachPin(AIN2, PWM_CH_AIN2);
+  ledcWrite(PWM_CH_AIN2, 0);
+
+  Wire.begin(I2C_SDA, I2C_SCL);
   lcd.init();
   lcd.backlight();
   updateLCD();
