@@ -80,13 +80,58 @@ The second tracking sensor is mounted **~7 cm to the right** of the left trackin
 
 ---
 
-## Step 6: Wiring the Safety Switches
-The limit switches prevent the motor from tearing the assembly apart when it reaches the ends of the rail.
+## Step 6: Wiring the Safety / Limit Switches
+The two lever microswitches are the boundary guards for the rail. When the carriage slides too far in either direction its actuator arm depresses a switch; the firmware reads it LOW, brakes instantly, and drives the goalie back toward centre (RECOVERING state) instead of pinning against the wall.
 
-1. Connect one terminal of the **Left Microswitch** to **ESP32 GPIO 18**.
-2. Connect the other terminal of the Left Microswitch to the **GND rail**.
-3. Connect one terminal of the **Right Microswitch** to **ESP32 GPIO 19**.
-4. Connect the other terminal of the Right Microswitch to the **GND rail**.
+### How the circuit works
+Both switch pins are configured `INPUT_PULLUP` in firmware. The internal pull-up holds the GPIO at 3.3 V (logic HIGH) while the switch is open. When the carriage closes the switch, the pin is pulled to GND (logic LOW), which the firmware reads as "limit hit".
+
+```
+ESP32 GPIO 18 ──────────────────┐
+(internal pull-up to 3.3 V)     │
+                            [SW COM ── NO]
+                                 │
+GND rail ────────────────────────┘
+```
+The same circuit applies to GPIO 19 for the right switch.
+
+> **⚠️ Use COM and NO, not COM and NC.** Lever microswitches have three terminals: Common (COM), Normally Open (NO), and Normally Closed (NC). Wire between **COM and NO only**. Wiring COM-NC makes the pin read LOW at all times, and the goalie will refuse to move in that direction even with nothing touching the switch.
+
+### Step-by-step wiring (both switches identical)
+**Left limit switch → GPIO 18**
+1. Identify the **COM** and **NO** terminals on the microswitch.
+2. Run a jumper from **COM** to the breadboard **GND rail**.
+3. Run a jumper from **NO** to **ESP32 GPIO 18**.
+4. No resistor needed — the firmware's internal pull-up handles it.
+
+**Right limit switch → GPIO 19**
+Repeat steps 1–4, connecting **NO** to **GPIO 19** instead.
+
+```
+Left  switch  COM ──► GND rail      NO ──► GPIO 18
+Right switch  COM ──► GND rail      NO ──► GPIO 19
+```
+
+### Mounting position
+Mount each switch so the carriage actuator arm presses the lever **2–3 mm before the hard mechanical stop**. This gives the motor's inertia room to coast to a halt without crashing into the rail end. Too far inward shrinks usable travel; too close and the carriage hits the hard stop before the switch trips. Orient the lever so the actuator presses it cleanly in a straight line, not at an angle that could flex it sideways and miss.
+
+### Verifying the switches before connecting the motor
+With the ESP32-S3 on USB and `DEBUG_SERIAL true`, the live diagnostic line (every 250 ms) includes a `lim` field:
+
+```
+lim L=1 R=1   (both open — normal)
+lim L=0 R=1   (left switch pressed)
+lim L=1 R=0   (right switch pressed)
+```
+
+Press each switch by hand and confirm the matching field drops to `0`. If a switch reads `0` while untouched it is wired COM-NC (swap to NO); if it never changes, the wire is in the wrong breadboard row.
+
+| Symptom | Likely cause | Fix |
+|:--------|:------------|:----|
+| Goalie won't move one direction at all | Switch wired COM-NC; pin stuck LOW | Rewire using the NO terminal |
+| Goalie ignores the switch, hits the hard stop | Switch wired to 3.3 V instead of GND | Wire COM/NO to GND, not 3.3 V |
+| Goalie stutters near one wall | Lever at wrong angle; intermittent contact | Re-aim lever so the actuator hits squarely |
+| `lim` field missing in serial output | `DEBUG_SERIAL false` | Set `DEBUG_SERIAL true` and re-upload |
 
 ---
 
@@ -131,6 +176,7 @@ Before pressing the power button on the Elegoo module, verify:
 - [ ] **Sensor Power:** All three HC-SR04 sensors have VCC on the 5V rail and GND on the GND rail.
 - [ ] **Motor Voltage:** The DRV8833 `VM` pin is connected to the DSN6000AUD 9V output, NOT directly to the 5V rail or the 9V AC/DC adapter.
 - [ ] **Tracking Pair Alignment:** The left and right tracking sensors are mounted side-by-side (~7 cm apart), both facing forward, with clear line-of-sight to the playing field.
+- [ ] **Limit Switches:** Each switch wired **COM → GND, NO → GPIO** (18 left, 19 right) — never COM-NC. With `DEBUG_SERIAL true`, `lim L`/`R` read `1` when open and drop to `0` only when pressed.
 - [ ] **Encoder Wiring:** Channel A → GPIO 1, Channel B → GPIO 2. If the encoder is a 5 V module, both channels pass through voltage dividers.
 - [ ] **RESET Button:** One terminal → GPIO 21, other terminal → GND rail.
 

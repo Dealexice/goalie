@@ -25,7 +25,7 @@ This document covers the system operation workflow and complete firmware. The fu
 | 9 | 100 µF electrolytic capacitor | 1 | Bulk decoupling across the DRV8833 motor supply (VM) |
 | 10 | Full-size breadboard (830 tie-point) | 1 | — |
 | 11 | Jumper wires (M-M, M-F) | ~35 | Assorted lengths |
-| 12 | 5 V power source | 1 | Powers ESP32-S3 and all three HC-SR04 sensors directly |
+| 12 | 5 V power source | 1 | Powers ESP32-S3 and all three HC-SR04 sensors directly |  
 | 13 | DSN6000AUD buck step-up module (5 V → 9 V) | 1 | Boosts 5 V input to 9 V to power the DRV8833 VM rail and DC motor |
 
 > **⚠️ Tracking sensor mounting.** The two tracking HC-SR04 sensors must be mounted **side-by-side** on the carriage, both facing forward, with approximately **6–8 cm** centre-to-centre spacing. The spacing doesn't need to be exact — the differential algorithm adapts — but both sensors must have an unobstructed forward view of the playing field.
@@ -44,8 +44,8 @@ The main control loop operates as a 4-state machine to intelligently handle trac
 
 1. **SEARCHING:** Ball not detected. Goalkeeper performs a slow left-right sweep to find the ball. Transitions to TRACKING the moment a valid distance is read.
 2. **TRACKING:** Ball is in the cone. Goalkeeper holds position and records consecutive valid readings to build a velocity/drift estimate. If the ball exits the cone (distance jumps to OOR), transitions to COMMITTED.
-3. **COMMITTED:** Ball left the cone. Goalkeeper drives hard in the direction it last saw the ball drifting and KEEPS DRIVING until the ball re-enters the cone, at which point it immediately transitions back to TRACKING. No timer — the ball finding is the only exit.
-4. **GOAL:** Ball detected behind the line by the goal sensor. Motor stops. OLED shows "GOAAAL!" in large text. No further movement until hardware reset.
+3. **COMMITTED:** Ball left the cone. Goalkeeper drives hard in the direction it last saw the ball drifting. If the ball re-enters the cone it transitions back to TRACKING. To avoid pinning/stalling at a rail end (which spikes motor current and causes false goal readings), it gives up and returns to the gentle SEARCHING sweep the instant a limit switch is hit *or* after `COMMIT_TIMEOUT_MS` elapses without re-finding the ball.
+4. **GOAL:** Ball detected behind the line by the goal sensor. Motor stops and the OLED shows "GOAAAL!" in large text for `GOAL_DISPLAY_MS`, then the goalkeeper automatically returns to SEARCHING for the next shot. The score is preserved and increments on every goal.
 
 ### Step 1 — System Boot and Hardware Initialization
 
@@ -81,8 +81,8 @@ Positive means the ball is to the right, negative to the left, zero means the ca
 ### Step 3 — Kinematic and Control Math
 
 1. **Error acquisition (difference of squares):** The ball's exact lateral offset is computed as `error = (dL² − dR²) / (2 · SENSOR_SPACING_CM)`, in real centimetres and independent of forward distance, then smoothed through an Exponential Moving Average (EMA) filter to produce `filteredError`. Because `error` is a true distance, `DEAD_ZONE_CM`/`KP_DUTY` stay in real-world units regardless of how far away the ball is.
-2. **Velocity prediction:** The firmware estimates the rate of change of the error signal from the measured loop `dt`, then projects it a fixed look-ahead horizon (`PREDICT_MS`) into the future: `predicted = filteredError + rate × PREDICT_MS`. This predicted error becomes the actual control setpoint.
-3. **Dead-zone evaluation:** The predicted error is evaluated symmetrically against `DEAD_ZONE_CM` (±1.5 cm). If the error falls within this band, the motor command drops to a hard brake, eliminating jittering when the goalie is already aligned.
+2. **Velocity prediction (filtered):** The firmware estimates the rate of change of the error from the measured loop `dt`, smooths that derivative with its own EMA (`RATE_ALPHA`) — the raw derivative of a noisy differential signal is the dominant jitter source — then projects it a fixed look-ahead horizon (`PREDICT_MS`) into the future: `predicted = filteredError + filteredRate × PREDICT_MS`. This predicted error becomes the control setpoint.
+3. **Hysteretic dead-zone evaluation:** The predicted error is evaluated against `DEAD_ZONE_CM`. Once the carriage is aligned (braked), it will not re-engage the motor until the error grows past `DEAD_ZONE_CM + DEAD_ZONE_HYST`. This hysteresis band absorbs sensor noise and overshoot so the goalie holds still instead of hunting/chattering around centre.
 
 ### Step 4 — Actuation and High-Frequency PWM
 
@@ -93,7 +93,7 @@ Positive means the ball is to the right, negative to the left, zero means the ca
 ### Step 5 — Score Tracking and Display Refresh
 
 1. **Staggered goal ping:** After the tracking pings complete, the code waits 2 ms before triggering the goal-line HC-SR04 (TRIG → GPIO 6, ECHO → GPIO 7). This stagger prevents ultrasonic crosstalk between the tracking pair and the goal sensor.
-2. **Debounced goal event:** If the beam is broken (reading drops below `GOAL_THRESHOLD_CM`), the code checks a `goalActive` software flag and a millisecond debounce timer (`GOAL_DEBOUNCE_MS`). If both conditions pass, the score increments and `goalActive` is set to prevent double-counting.
+2. **Confirmed, debounced goal event:** A goal only registers when the goal-line reading stays below `GOAL_THRESHOLD_CM` for `GOAL_CONFIRM_COUNT` consecutive loop iterations (rejecting single spurious short pings from motor vibration or ultrasonic crosstalk while driving hard in COMMITTED) *and* at least `GOAL_DEBOUNCE_MS` has elapsed since the last goal. When both conditions pass, the score increments, the goalie shows "GOAAAL!" for `GOAL_DISPLAY_MS`, then automatically resumes play with the score preserved.
 3. **OLED frame-buffer push:** A score change triggers `updateDisplay()`. The ESP32-S3 clears the U8g2 frame buffer, draws the new `Goals: X` string with an enlarged font, and transmits the full 128×64 bitmask over I2C to the OLED panel.
 4. **Loop timing:** The loop measures its own elapsed time. If all operations finish in under 10 ms, the microcontroller sleeps for the remainder to maintain a strict, deterministic 100 Hz (10 ms) execution cycle.
 
@@ -167,16 +167,18 @@ Compile and upload `goalkeeper/goalkeeper.ino`. This listing is identical to tha
 //              boot (hardware reset = new shot).
 //
 //  COMMITTED   Ball left the cone. Goalkeeper drives hard in the
-//              direction it last saw the ball drifting and KEEPS
-//              DRIVING until the ball re-enters the cone, at which
-//              point it immediately transitions back to TRACKING.
-//              No timer — the ball finding is the only exit.
-//              If a limit switch is hit the goalkeeper reverses
-//              slowly until the ball is found again.
+//              direction it last saw the ball drifting. If the ball
+//              re-enters the cone it returns to TRACKING. To avoid
+//              pinning/stalling at a rail end (which spikes current
+//              and triggers false goals), it gives up and returns to
+//              the gentle SEARCHING sweep the instant a limit switch
+//              is hit OR after COMMIT_TIMEOUT_MS without re-finding it.
 //
 //  GOAL        Ball detected behind the line by the goal sensor.
-//              Motor stops. OLED shows "GOAAAL!" in large text.
-//              No further movement until hardware reset.
+//              Motor stops and the OLED shows "GOAAAL!" in large text
+//              for GOAL_DISPLAY_MS, then the goalkeeper automatically
+//              returns to SEARCHING for the next shot. The score is
+//              preserved and increments on every goal.
 // ═══════════════════════════════════════════════════════════════
 
 #include <U8g2lib.h>
@@ -210,12 +212,18 @@ Compile and upload `goalkeeper/goalkeeper.ino`. This listing is identical to tha
 
 // ─── Tunable Constants ───────────────────────────────────────
 #define SENSOR_SPACING_CM 7.0f    // arm span S: centre-to-centre L<->R spacing; set to the MEASURED value
-#define DEAD_ZONE_CM      1.5f    // |error| below this -> brake (threshold only)
+#define DEAD_ZONE_CM      2.0f    // |error| below this -> brake (carriage is "aligned")
+#define DEAD_ZONE_HYST    2.0f    // once aligned, error must exceed DEAD_ZONE_CM+this to re-engage
+                                  // (hysteresis kills the chatter/limit-cycle around centre)
 #define BALL_MAX_CM       55.0f   // ignore readings beyond this
-#define PREDICT_MS        40.0f   // fixed look-ahead horizon (ms)
+#define PREDICT_MS        25.0f   // fixed look-ahead horizon (ms); applied to the FILTERED rate
+#define RATE_ALPHA        0.20f   // EMA on the derivative — raw d(error)/dt is very noisy
 #define KP_DUTY           14.0f   // PWM duty per cm of error
-#define GOAL_THRESHOLD_CM 8.0f
+#define GOAL_THRESHOLD_CM 5.0f
 #define GOAL_DEBOUNCE_MS  1500
+#define GOAL_DISPLAY_MS   2500    // how long to show "GOAAAL!" before resuming play
+#define GOAL_CONFIRM_COUNT 3      // consecutive sub-threshold pings required to count a goal
+                                  // (rejects single spurious HC-SR04 spikes from motor noise)
 #define LOOP_MS           10
 #define MIN_PWM_DUTY      90
 #define MAX_PWM_DUTY      255
@@ -226,9 +234,10 @@ Compile and upload `goalkeeper/goalkeeper.ino`. This listing is identical to tha
 #define TRACK_STAGGER_US  2000    // µs gap between L and R pings (avoids crosstalk)
 
 // ─── State Machine Constants ─────────────────────────────────
-#define SWEEP_DUTY    MIN_PWM_DUTY    // slow sweep speed in SEARCHING state
-#define COMMIT_DUTY   220             // aggressive drive in COMMITTED state (~86% duty)
-#define REVERSE_DUTY  MIN_PWM_DUTY    // slow reverse when limit hit in COMMITTED
+#define SWEEP_DUTY        MIN_PWM_DUTY  // slow sweep speed in SEARCHING state
+#define COMMIT_DUTY       200           // aggressive drive in COMMITTED state (~78% duty)
+#define COMMIT_TIMEOUT_MS 900           // give up the commit after this long without re-finding
+                                        // the ball, so it never pins/stalls at an endstop
 
 // ─── Position memory (encoder reposition + NVS) ──────────────
 #define ENCODER_INVERT    false   // flip if the encoder counts DOWN when moving RIGHT
@@ -237,6 +246,8 @@ Compile and upload `goalkeeper/goalkeeper.ino`. This listing is identical to tha
 #define GOTO_TIMEOUT_MS   6000    // ms watchdog on a reposition move
 #define JOG_MS            120     // nudge duration for serial 'a'/'d' jogging
 #define BTN_DEBOUNCE_MS   40      // RESET button debounce
+#define ENC_MIN_HEALTH_COUNTS 5   // min |counts| expected during a real homing travel;
+                                  // fewer than this after driving => encoder likely dead
 
 // ─── PWM Configuration (v3.x pin-based LEDC) ─────────────────
 #define PWM_FREQ      20000
@@ -265,15 +276,23 @@ int   commitDir  = 0;         // COMMITTED drive direction (logical motor dir)
 // ─── Global State ────────────────────────────────────────────
 float         filteredError  = 0.0f;
 float         prevError      = 0.0f;
+float         filteredRate   = 0.0f;  // EMA-smoothed d(error)/dt, cm/ms
+bool          aligned        = false; // true while inside the hysteretic dead zone (motor braked)
 int           score          = 0;
 unsigned long lastGoalMs     = 0;
+unsigned long goalScoredMs   = 0;     // when the current goal was scored (drives the celebration timeout)
+unsigned long commitStartMs  = 0;     // when COMMITTED was entered (drives the commit timeout)
+int           goalBelowCount = 0;     // consecutive frames the goal sensor read below threshold
 unsigned long lastLoopUs     = 0;
 unsigned long lastDiagMs     = 0;
 bool          ballWasLost    = true;
+int           lastMotorDir   = 0;     // last direction sent to driveRaw (+1 L, -1 R, 0 brake)
+int           lastMotorDuty  = 0;     // last PWM duty actually applied (0 = braked/idle)
 
 ESP32Encoder  encoder;                  // quadrature encoder on the motor shaft
 Preferences   prefs;                    // NVS storage for the marked position
 long          markedCount    = 0;       // saved home position (counts from left datum)
+bool          encoderHealthy = true;    // set by homeCarriage() self-test; gates closed-loop reset
 
 // ─── Sensor Functions ────────────────────────────────────────
 float ping(uint8_t trigPin, uint8_t echoPin) {
@@ -336,6 +355,10 @@ void driveRaw(int logicalDir, int duty) {
       ledcWrite(AIN2, PWM_FULL);
       break;
   }
+  // Record what was actually applied so the diagnostics can show whether the
+  // firmware is commanding motion (vs. braking) at any instant.
+  lastMotorDir  = logicalDir;
+  lastMotorDuty = (logicalDir == 0) ? 0 : d;
 }
 
 void setMotor(int direction, int duty) {
@@ -441,18 +464,29 @@ void markPosition() {
   updateDisplay();
 }
 
-// Full game reset: zero the score, return to SEARCHING, drive back to mark.
+// Forward declarations: resetGame() uses both before their definitions appear.
+void homeCarriage();
+void centerByTime();
+
+// Full game reset: zero the score, return to SEARCHING, drive back to the mark.
+// Re-homes first so an encoder datum that drifted during play (stalls, missed
+// counts) is re-zeroed before the reposition — otherwise the absolute target is
+// stale and the carriage stops in the wrong place.
 void resetGame() {
   if (DEBUG_SERIAL) Serial.println("RESET: score=0, recentering...");
   score = 0;
   commitDir = 0;
   ballWasLost = true;
+  aligned = false;
   filteredError = 0.0f;
   prevError = 0.0f;
+  filteredRate = 0.0f;
   state = SEARCHING;
   sweepDir = -1;
   displayMessage("RESET...");
-  gotoCount(markedCount);
+  homeCarriage();                       // re-establish the zero datum (and refresh encoder health)
+  if (encoderHealthy) gotoCount(markedCount);   // closed-loop to the saved centre
+  else                centerByTime();           // encoder unusable -> approximate centre
   updateDisplay();
 }
 
@@ -465,7 +499,50 @@ void jog(int dir) {
   if (DEBUG_SERIAL) Serial.printf("pos = %ld counts\n", readPos());
 }
 
-// Serial console: m=mark, r=reset, a=jog left, d=jog right.
+// Drive one direction for a short burst as part of the motor self-test.
+// Endstop-guarded for safety; reports the encoder delta so you can confirm
+// motion even without watching the carriage.
+void driveTest(int dir, const char *label) {
+  if (DEBUG_SERIAL) Serial.printf("  MOTOR TEST %-5s (dir %+d, duty 200): ", label, dir);
+  long c0 = (long)encoder.getCount();
+  unsigned long t0 = millis();
+  bool blocked = false;
+  while (millis() - t0 < 600) {
+    if ((dir == 1  && digitalRead(LIMIT_LEFT)  == LOW) ||
+        (dir == -1 && digitalRead(LIMIT_RIGHT) == LOW)) { blocked = true; break; }
+    driveRaw(dir, 200);
+    delay(10);
+  }
+  driveRaw(0, 0);
+  delay(250);
+  long delta = (long)encoder.getCount() - c0;
+  if (DEBUG_SERIAL) {
+    if (blocked) Serial.printf("blocked by limit switch (encoder delta %ld)\n", delta);
+    else         Serial.printf("encoder delta %ld\n", delta);
+  }
+}
+
+// Motor self-test ('t'): exercises the full ESP32 -> DRV8833 -> motor chain
+// directly, independent of the ultrasonic sensors. Watch BOTH the serial encoder
+// delta AND the carriage itself:
+//   * Carriage MOVES  -> driver, motor and 9V VM rail are fine; any "won't move"
+//                        in normal play is upstream (control logic, a stuck limit
+//                        switch, or the sensors gating it — see the live lim/mot
+//                        fields in the diagnostic line).
+//   * Carriage STILL  -> hardware fault: 9V VM rail, DRV8833 nSLEEP (must be HIGH),
+//                        AIN1/AIN2 wires (GPIO15/16), common ground, or the motor.
+void motorSelfTest() {
+  if (DEBUG_SERIAL)
+    Serial.printf("== MOTOR SELF-TEST ==  limits now: L=%d R=%d (1=open/normal, 0=pressed)\n",
+                  digitalRead(LIMIT_LEFT), digitalRead(LIMIT_RIGHT));
+  driveTest(+1, "LEFT");
+  driveTest(-1, "RIGHT");
+  if (DEBUG_SERIAL)
+    Serial.println("== done == If it did NOT move: check 9V VM rail, nSLEEP=HIGH, "
+                   "AIN1/AIN2 (GPIO15/16), common GND, motor leads.");
+}
+
+// Serial console: m=mark, r=reset, a=jog left, d=jog right, t=motor self-test.
 void handleSerial() {
   while (Serial.available()) {
     char c = Serial.read();
@@ -474,20 +551,28 @@ void handleSerial() {
       case 'r': case 'R': resetGame();    break;
       case 'a': case 'A': jog(+1);        break;   // toward LEFT
       case 'd': case 'D': jog(-1);        break;   // toward RIGHT
+      case 't': case 'T': motorSelfTest(); break;  // full motor-chain test
       default: break;
     }
   }
 }
 
-// Debounced falling-edge detect on the RESET button (active LOW).
+// Debounced press detect on the RESET button (active LOW, INPUT_PULLUP).
+// Canonical settle debounce: the raw reading must hold steady for BTN_DEBOUNCE_MS
+// before the stable state updates, so contact bounce can't drop or double a press.
+// Returns true once per HIGH->LOW (press) transition.
 bool resetButtonPressed() {
-  static bool          prev = HIGH;
-  static unsigned long lastChange = 0;
-  bool cur = digitalRead(RESET_BTN);
-  if (cur != prev && (millis() - lastChange) > BTN_DEBOUNCE_MS) {
-    lastChange = millis();
-    prev = cur;
-    if (cur == LOW) return true;       // just pressed
+  static bool          stable       = HIGH;   // last debounced state
+  static bool          lastRaw      = HIGH;   // last raw sample
+  static unsigned long lastChangeMs = 0;      // when the raw sample last changed
+  bool raw = digitalRead(RESET_BTN);
+  if (raw != lastRaw) {                        // bouncing — restart the settle timer
+    lastRaw = raw;
+    lastChangeMs = millis();
+  }
+  if ((millis() - lastChangeMs) > BTN_DEBOUNCE_MS && raw != stable) {
+    stable = raw;                              // accept the settled level
+    if (stable == LOW) return true;            // confirmed press
   }
   return false;
 }
@@ -495,7 +580,13 @@ bool resetButtonPressed() {
 // ─── Homing ──────────────────────────────────────────────────
 // Drive to the LEFT endstop and zero the encoder there: this is the absolute
 // position datum, re-established on every boot so the NVS-saved mark is valid.
+//
+// The homing travel doubles as an ENCODER SELF-TEST: we record the position
+// before and after the move. A healthy encoder must register many counts; and
+// because we drive LEFT, readPos() must DECREASE (it increases moving right).
+// If neither holds, reset-to-center cannot work and we say so on the serial log.
 void homeCarriage() {
+  long startPos = readPos();                         // position before homing travel
   unsigned long t0 = millis();
   while (digitalRead(LIMIT_LEFT) == HIGH) {
     driveRaw(1, MIN_PWM_DUTY);                       // toward LEFT
@@ -504,7 +595,49 @@ void homeCarriage() {
   }
   driveRaw(0, 0);                                    // brake
   delay(200);
+
+  unsigned long droveMs = millis() - t0;             // how long we actually drove
+  long delta = readPos() - startPos;                 // signed travel in counts
+
+  // Classify encoder health. A healthy encoder registers many counts AND, because
+  // we drove LEFT, readPos() must DECREASE (delta < 0). Disconnected or inverted
+  // => the closed-loop reset can't work, so fall back to time-based centering.
+  if (droveMs < 300) {
+    // Too little travel to judge (already at the endstop) — keep prior verdict.
+    if (DEBUG_SERIAL)
+      Serial.printf("Encoder check skipped (homing travel only %lu ms). Use 'a'/'d' to verify.\n", droveMs);
+  } else if (labs(delta) < ENC_MIN_HEALTH_COUNTS) {
+    encoderHealthy = false;
+    if (DEBUG_SERIAL)
+      Serial.printf("**WARNING** encoder read %ld counts over %lu ms of travel — likely "
+                    "DISCONNECTED. Using time-based centering. Check ENC_A=GPIO%d, "
+                    "ENC_B=GPIO%d wiring/power.\n", delta, droveMs, ENC_A, ENC_B);
+  } else if (delta > 0) {
+    encoderHealthy = false;
+    if (DEBUG_SERIAL)
+      Serial.printf("**WARNING** encoder counted UP (%+ld) while homing LEFT — sign is "
+                    "INVERTED. Using time-based centering; flip ENCODER_INVERT (currently %s) "
+                    "for closed-loop reset.\n", delta, ENCODER_INVERT ? "true" : "false");
+  } else {
+    encoderHealthy = true;
+    if (DEBUG_SERIAL)
+      Serial.printf("Encoder OK: %+ld counts during homing (sign correct).\n", delta);
+  }
+
   encoder.clearCount();                              // left endstop = position 0
+}
+
+// Time-based centering fallback (encoder unusable): from the LEFT endstop, drive
+// RIGHT for a fixed time to an approximate centre. Assumes the carriage is already
+// homed left (call homeCarriage() first).
+void centerByTime() {
+  unsigned long s = millis();
+  while ((millis() - s) < HOMING_CENTER_MS) {
+    if (digitalRead(LIMIT_RIGHT) == LOW) break;
+    driveRaw(-1, MIN_PWM_DUTY);                       // toward RIGHT
+    delay(5);
+  }
+  driveRaw(0, 0);
 }
 
 // ─── Setup ───────────────────────────────────────────────────
@@ -542,17 +675,12 @@ void setup() {
   if (prefs.isKey("markCount")) {
     markedCount = prefs.getLong("markCount", 0);
     if (DEBUG_SERIAL) Serial.printf("Loaded mark: %ld counts\n", markedCount);
-    gotoCount(markedCount);
+    if (encoderHealthy) gotoCount(markedCount);   // closed-loop to the saved centre
+    else                centerByTime();           // encoder unusable -> approximate centre
   } else {
     // No mark yet: drive right for a fixed time to an approximate centre and
     // adopt that as the default home until the user marks a new one.
-    unsigned long s = millis();
-    while ((millis() - s) < HOMING_CENTER_MS) {
-      if (digitalRead(LIMIT_RIGHT) == LOW) break;
-      driveRaw(-1, MIN_PWM_DUTY);                       // toward RIGHT
-      delay(5);
-    }
-    driveRaw(0, 0);
+    centerByTime();
     markedCount = readPos();
     if (DEBUG_SERIAL) Serial.println("No saved mark; using centre default. Send 'm' to set one.");
   }
@@ -562,15 +690,34 @@ void setup() {
 
   lastLoopUs = micros();
   if (DEBUG_SERIAL) {
-    Serial.println("Goalkeeper ready.  Serial: m=mark  r=reset  a=jog left  d=jog right.");
+    Serial.println("Goalkeeper ready.  Serial: m=mark  r=reset  a=jog left  d=jog right  t=motor test.");
   }
 }
 
 // ─── Main Loop (state-machine driven) ────────────────────────
 void loop() {
-  // ── GOAL state: terminal. No further movement until hardware reset. ──
+  // ── GOAL state: celebrate the goal, then resume play (score persists). ──
   if (state == GOAL_SCORED) {
-    delay(LOOP_MS);
+    // Still service operator input so a reset works mid-celebration.
+    handleSerial();
+    if (resetButtonPressed()) { resetGame(); return; }
+
+    if (millis() - goalScoredMs >= GOAL_DISPLAY_MS) {
+      // Return to play. Score is kept; the next goal increments it again.
+      state         = SEARCHING;
+      sweepDir      = -1;
+      commitDir     = 0;
+      ballWasLost   = true;
+      aligned       = false;
+      filteredError = 0.0f;
+      prevError     = 0.0f;
+      filteredRate  = 0.0f;
+      lastGoalMs    = millis();   // fresh debounce window so a lingering ball isn't re-counted
+      updateDisplay();
+      if (DEBUG_SERIAL) Serial.println("Resuming play after goal.");
+    } else {
+      delay(LOOP_MS);
+    }
     return;
   }
 
@@ -600,14 +747,25 @@ void loop() {
   unsigned long now = millis();
 
   // ── Check goal line (in all active states) ──
-  if (goalDist < GOAL_THRESHOLD_CM && (now - lastGoalMs) > GOAL_DEBOUNCE_MS) {
+  // Require GOAL_CONFIRM_COUNT consecutive sub-threshold readings so a single
+  // spurious short ping (motor vibration / ultrasonic crosstalk while driving
+  // hard in COMMITTED) can't be mistaken for a real goal.
+  if (goalDist < GOAL_THRESHOLD_CM) {
+    if (goalBelowCount < GOAL_CONFIRM_COUNT) goalBelowCount++;
+  } else {
+    goalBelowCount = 0;
+  }
+
+  if (goalBelowCount >= GOAL_CONFIRM_COUNT && (now - lastGoalMs) > GOAL_DEBOUNCE_MS) {
     score++;
     lastGoalMs = now;
+    goalScoredMs = now;
+    goalBelowCount = 0;
     state = GOAL_SCORED;
     setMotor(0, 0);
     updateDisplay();
-    if (DEBUG_SERIAL) Serial.printf("GOAL #%d — game over!\n", score);
-    return;   // stop immediately; next loop() hits the early return
+    if (DEBUG_SERIAL) Serial.printf("GOAL #%d — resuming in %d ms\n", score, GOAL_DISPLAY_MS);
+    return;   // celebrate; the early return at the top of loop() resumes play
   }
 
   // ── State machine ─────────────────────────────────────────
@@ -629,6 +787,8 @@ void loop() {
         float xOffset  = (dL * dL - dR * dR) / (2.0f * SENSOR_SPACING_CM);
         filteredError  = xOffset;
         prevError      = xOffset;
+        filteredRate   = 0.0f;
+        aligned        = false;
         ballWasLost    = false;
         commitDir      = 0;
         state          = TRACKING;
@@ -648,24 +808,31 @@ void loop() {
         filteredError = emaFilter(xOffset, filteredError);
 
         if (ballWasLost) {
-          prevError   = filteredError;   // zero velocity on re-acquisition
-          ballWasLost = false;
+          prevError    = filteredError;   // zero velocity on re-acquisition
+          filteredRate = 0.0f;
+          ballWasLost  = false;
         }
 
-        // Fixed-horizon prediction on the lateral-offset signal.
-        float rate = (filteredError - prevError) / dt;   // cm/ms
-        predicted  = filteredError + rate * PREDICT_MS;
-        error      = predicted;
+        // Look-ahead on the lateral offset. The raw derivative of a noisy signal
+        // is itself very noisy, so smooth it (EMA) before projecting — this is the
+        // main jitter source if left unfiltered.
+        float rawRate = (filteredError - prevError) / dt;            // cm/ms
+        filteredRate  = RATE_ALPHA * rawRate + (1.0f - RATE_ALPHA) * filteredRate;
+        predicted     = filteredError + filteredRate * PREDICT_MS;
+        error         = predicted;
+        prevError     = filteredError;
 
-        // Drive motor to minimize error.
-        if (error > DEAD_ZONE_CM) {
-          int duty = constrain((int)(error * KP_DUTY), MIN_PWM_DUTY, MAX_PWM_DUTY);
-          setMotor(-1, duty);   // ball is to the right -> move RIGHT
-        } else if (error < -DEAD_ZONE_CM) {
-          int duty = constrain((int)(-error * KP_DUTY), MIN_PWM_DUTY, MAX_PWM_DUTY);
-          setMotor(1, duty);    // ball is to the left -> move LEFT
+        // Hysteretic dead zone: once aligned, require the error to grow past
+        // DEAD_ZONE_CM + DEAD_ZONE_HYST before re-engaging. This absorbs sensor
+        // noise and overshoot so the carriage stops hunting around centre.
+        float reengage = aligned ? (DEAD_ZONE_CM + DEAD_ZONE_HYST) : DEAD_ZONE_CM;
+        if (fabsf(error) <= reengage) {
+          setMotor(0, 0);          // close enough -> brake and hold
+          aligned = true;
         } else {
-          setMotor(0, 0);       // within dead zone -> brake
+          aligned = false;
+          int duty = constrain((int)(fabsf(error) * KP_DUTY), MIN_PWM_DUTY, MAX_PWM_DUTY);
+          setMotor(error > 0 ? -1 : 1, duty);   // +error: ball right -> move RIGHT (-1)
         }
 
         // Update commit direction: where was the ball heading?
@@ -673,15 +840,14 @@ void loop() {
         if (predicted > DEAD_ZONE_CM)       commitDir = -1;   // ball heading right
         else if (predicted < -DEAD_ZONE_CM) commitDir =  1;   // ball heading left
         // else: centered — keep the previous commitDir
-
-        prevError = filteredError;
       } else {
         // Ball left the cone → commit (or fall back to searching).
         setMotor(0, 0);
         ballWasLost = true;
 
         if (commitDir != 0) {
-          state = COMMITTED;
+          state         = COMMITTED;
+          commitStartMs = now;        // start the commit timeout
         } else {
           state = SEARCHING;          // no drift info; go back to sweeping
         }
@@ -697,17 +863,30 @@ void loop() {
         float xOffset  = (dL * dL - dR * dR) / (2.0f * SENSOR_SPACING_CM);
         filteredError  = xOffset;
         prevError      = xOffset;
+        filteredRate   = 0.0f;
+        aligned        = false;
         ballWasLost    = false;
         state          = TRACKING;
         updateDisplay();
         // Motor command will be set on the next TRACKING iteration.
       } else {
-        // Keep driving in commitDir. If the limit switch in that direction
-        // is hit, reverse slowly until the ball is found again.
+        // Drive hard in commitDir, but NEVER pin/stall at an endstop: the instant
+        // the limit in that direction is hit — or COMMIT_TIMEOUT_MS elapses without
+        // re-finding the ball — stop and fall back to the gentle SEARCHING sweep.
+        // (A sustained high-duty stall draws huge current, vibrates the rig, and
+        // makes the goal sensor read false goals.)
         bool limitInCommit = (commitDir == 1  && digitalRead(LIMIT_LEFT)  == LOW) ||
                              (commitDir == -1 && digitalRead(LIMIT_RIGHT) == LOW);
-        if (limitInCommit) {
-          setMotor(-commitDir, REVERSE_DUTY);   // reverse slowly
+        bool timedOut = (now - commitStartMs) > COMMIT_TIMEOUT_MS;
+        if (limitInCommit || timedOut) {
+          setMotor(0, 0);
+          commitDir = 0;
+          sweepDir  = -1;
+          state     = SEARCHING;
+          updateDisplay();
+          if (DEBUG_SERIAL)
+            Serial.println(limitInCommit ? "COMMIT hit endstop -> SEARCHING"
+                                          : "COMMIT timed out -> SEARCHING");
         } else {
           setMotor(commitDir, COMMIT_DUTY);     // hard drive
         }
@@ -742,6 +921,11 @@ void loop() {
     }
     Serial.print("   |   Goal = ");
     printCm(goalDist);
+    Serial.printf("   |   pos = %ld (mark %ld)", readPos(), markedCount);
+    // lim 1=open/normal, 0=pressed (a 0 with nothing pressed blocks that direction);
+    // mot shows what the firmware is commanding right now (dir 0 + duty 0 = braked).
+    Serial.printf("   |   lim L=%d R=%d   |   mot dir=%+d duty=%d",
+                  digitalRead(LIMIT_LEFT), digitalRead(LIMIT_RIGHT), lastMotorDir, lastMotorDuty);
     Serial.println();
   }
 
@@ -751,5 +935,4 @@ void loop() {
     delay(LOOP_MS - elapsed);
   }
 }
-
 ```
